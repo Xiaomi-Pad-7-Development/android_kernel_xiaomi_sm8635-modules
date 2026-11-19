@@ -5602,8 +5602,6 @@ static int32_t nvt_ts_suspend(struct device *dev)
 		return 0;
 	}
 
-	if (!ts->gesture_command)
-		ts->gesture_command = 0x01;
 	dsi_panel_gesture_enable(!!ts->gesture_command);
 	NVT_LOG("start, gesture_command:0x%02x\n", ts->gesture_command);
 	pm_stay_awake(dev);
