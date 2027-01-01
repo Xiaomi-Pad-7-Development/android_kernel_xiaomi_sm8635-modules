@@ -270,6 +270,6 @@ static const int mi_bl_level_remap[BL_LEVEL_MAX+1] = {
 2046,2046,2046,2046,2047,2047,2047,2047 };
 
 int mi_backlight_ktz8866_init(void);
-int ktz8866_backlight_update_status(unsigned int backlight);
+int ktz8866_backlight_update_status(unsigned int backlight, bool o82);
 
 #endif

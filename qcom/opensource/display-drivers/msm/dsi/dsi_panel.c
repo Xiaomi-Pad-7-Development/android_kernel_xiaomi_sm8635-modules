@@ -811,6 +811,7 @@ int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
 	u32 last_bl_level = 0;
 #endif
 	struct dsi_backlight_config *bl = &panel->bl_config;
+	enum mi_project_panel_id id;
 
 	if (panel->host_config.ext_bridge_mode)
 		return 0;
@@ -931,12 +932,11 @@ int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
 		 * region mapping and perceptual remap table. Without this the
 		 * value was silently discarded (this case used to just break).
 		 */
-		if (mi_get_panel_id(panel->mi_cfg.mi_panel_id) == O82_PANEL_PB ||
-		    mi_get_panel_id(panel->mi_cfg.mi_panel_id) == O81_PANEL_PB ||
-		    mi_get_panel_id(panel->mi_cfg.mi_panel_id) == O82_PANEL_PA ||
-		    mi_get_panel_id(panel->mi_cfg.mi_panel_id) == O81_PANEL_PA) {
-			rc = ktz8866_backlight_update_status(bl_lvl);
-		}
+		id = mi_get_panel_id(panel->mi_cfg.mi_panel_id);
+		if (id == O82_PANEL_PA || id == O82_PANEL_PB)
+			rc = ktz8866_backlight_update_status(bl_lvl, true);
+		else if (id == O81_PANEL_PA || id == O81_PANEL_PB)
+			rc = ktz8866_backlight_update_status(bl_lvl, false);
 		break;
 	case DSI_BACKLIGHT_PWM:
 		rc = dsi_panel_update_pwm_backlight(panel, bl_lvl);

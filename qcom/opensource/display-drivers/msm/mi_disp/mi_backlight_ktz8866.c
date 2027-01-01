@@ -101,10 +101,140 @@ static const struct ktz_ops ops = {
 	.get_brightness	= ktz_get_brightness,
 };
 
-int ktz8866_backlight_update_status(unsigned int level)
+/*
+ * O82 uses two controllers. Preload both brightness codes while dark, then
+ * enable the sinks together. The high nibble selects a 2^(n-1) ms ramp.
+ * Keep the off timing, brightness map and current settings from firmware.
+ */
+#define O82_MODE_MASK		(BIT(0) | BIT(2) | BIT(3))
+#define O82_RAMP_ON_MASK	GENMASK(7, 4)
+#define O82_RAMP_ON_128MS	(8 << 4)
+#define O82_LINEAR_RAMP		BIT(1)
+
+static int ktz8866_verify(struct regmap *map, unsigned int reg, unsigned int expected)
+{
+	unsigned int value;
+	int ret;
+
+	ret = regmap_read(map, reg, &value);
+	if (ret)
+		return ret;
+	return value == expected ? 0 : -EIO;
+}
+
+/* Return one to keep the normal path for non-wake updates or boot handoff. */
+static int ktz8866_wake_pair(unsigned int brightness)
+{
+	struct ktz8866_led *ktz, *pair[2];
+	unsigned int timing[2], cfg[2], enable, lsb[2], msb[2];
+	int count = 0, i, ret, err = 0;
+
+	list_for_each_entry(ktz, &ktz8866_dev_list, entry) {
+		if (ktz->ktz8866_status || count == ARRAY_SIZE(pair))
+			return 1;
+		pair[count++] = ktz;
+	}
+	if (count != ARRAY_SIZE(pair))
+		return 1;
+
+	for (i = 0; i < count; i++) {
+		ktz = pair[i];
+		ret = regmap_read(ktz->regmap, KTZ8866_DISP_BL_ENABLE, &enable);
+		if (ret)
+			return ret;
+		/* Leave an already lit boot display on its normal path. */
+		if (enable & BIT(7))
+			return -EBUSY;
+		if (enable != 0x3f)
+			return 1;
+		ret = regmap_read(ktz->regmap, KTZ8866_DISP_BC1, &cfg[i]);
+		if (ret)
+			return ret;
+		ret = regmap_read(ktz->regmap, KTZ8866_DISP_DIMMING, &timing[i]);
+		if (ret)
+			return ret;
+		ret = regmap_read(ktz->regmap, KTZ8866_DISP_BB_LSB, &lsb[i]);
+		if (ret)
+			return ret;
+		ret = regmap_read(ktz->regmap, KTZ8866_DISP_BB_MSB, &msb[i]);
+		if (ret)
+			return ret;
+	}
+	if ((cfg[0] ^ cfg[1]) & O82_MODE_MASK)
+		return 1;
+
+	for (i = 0; i < count; i++) {
+		struct regmap *map = pair[i]->regmap;
+
+		ret = regmap_update_bits(map, KTZ8866_DISP_BC1, O82_LINEAR_RAMP,
+					 O82_LINEAR_RAMP);
+		if (ret)
+			goto restore;
+		ret = regmap_update_bits(map, KTZ8866_DISP_DIMMING, O82_RAMP_ON_MASK,
+					 O82_RAMP_ON_128MS);
+		if (ret)
+			goto restore;
+		ret = regmap_update_bits(map, KTZ8866_DISP_BB_LSB, 7, brightness);
+		if (ret)
+			goto restore;
+		ret = regmap_write(map, KTZ8866_DISP_BB_MSB, brightness >> 3);
+		if (ret)
+			goto restore;
+		ret = ktz8866_verify(map, KTZ8866_DISP_BC1, cfg[i] | O82_LINEAR_RAMP);
+		if (ret)
+			goto restore;
+		ret = ktz8866_verify(map, KTZ8866_DISP_DIMMING,
+				     (timing[i] & ~O82_RAMP_ON_MASK) | O82_RAMP_ON_128MS);
+		if (ret)
+			goto restore;
+		ret = ktz8866_verify(map, KTZ8866_DISP_BB_LSB, (lsb[i] & ~7) | (brightness & 7));
+		if (ret)
+			goto restore;
+		ret = ktz8866_verify(map, KTZ8866_DISP_BB_MSB, brightness >> 3);
+		if (ret)
+			goto restore;
+	}
+
+	for (i = 0; i < count; i++) {
+		ret = regmap_update_bits(pair[i]->regmap, KTZ8866_DISP_BL_ENABLE,
+					 KTZ8866_backlight_EN_MASK, KTZ8866_backlight_EN_MASK);
+		if (ret)
+			goto restore;
+	}
+	for (i = 0; i < count; i++) {
+		ret = ktz8866_verify(pair[i]->regmap, KTZ8866_DISP_BL_ENABLE,
+				     enable | KTZ8866_backlight_EN_MASK);
+		if (ret)
+			goto restore;
+	}
+	for (i = 0; i < count; i++) {
+		pair[i]->ktz8866_status = true;
+		pair[i]->level = brightness;
+	}
+	return 0;
+
+restore:
+	/* A failed transfer may still have reached either chip. */
+	for (i = 0; i < count; i++)
+		err |= regmap_update_bits(pair[i]->regmap, KTZ8866_DISP_BL_ENABLE,
+				   KTZ8866_backlight_EN_MASK, 0);
+	for (i = 0; i < count; i++) {
+		struct regmap *map = pair[i]->regmap;
+
+		err |= regmap_write(map, KTZ8866_DISP_BB_LSB, lsb[i]);
+		err |= regmap_write(map, KTZ8866_DISP_BB_MSB, msb[i]);
+		err |= regmap_write(map, KTZ8866_DISP_DIMMING, timing[i]);
+		err |= regmap_write(map, KTZ8866_DISP_BC1, cfg[i]);
+	}
+	if (err)
+		pr_err("failed to restore the backlight pair after wake error %d\n", ret);
+	return ret;
+}
+
+int ktz8866_backlight_update_status(unsigned int level, bool o82)
 {
 	int ret = 0;
-	static struct ktz8866_led *ktz;
+	struct ktz8866_led *ktz;
 	int exponential_bl = level;
 	int brightness = 0;
 
@@ -127,10 +257,17 @@ int ktz8866_backlight_update_status(unsigned int level)
 	pr_info("ktz8866 backlight 0x%02x ,exponential brightness %d \n", brightness, exponential_bl);
 
 	mutex_lock(&ktz8866_dev_list_mutex);
+	if (o82 && brightness) {
+		ret = ktz8866_wake_pair(brightness);
+		if (ret <= 0)
+			goto out;
+		ret = 0;
+	}
 	list_for_each_entry(ktz, &ktz8866_dev_list, entry) {
 		ret = ktz->ops->update_status(ktz, brightness);
 		//ret = ktz->ops->get_brightness(ktz, KTZ8866_DISP_BB_MSB, &read);
 	}
+out:
 	mutex_unlock(&ktz8866_dev_list_mutex);
 	return ret;
 }
@@ -153,12 +290,13 @@ static int ktz8866_probe(struct i2c_client *i2c,
 		return -ENOMEM;
 	}
 	pdata->regmap = devm_regmap_init_i2c(i2c, &ktz8866_i2c_regmap_config);
-	if(!pdata->regmap) {
-		pr_err("init regmap failed\n");
-		ret = -EINVAL;
-	}
+	if (IS_ERR(pdata->regmap))
+		return PTR_ERR(pdata->regmap);
 	pdata->ops = &ops;
+	i2c_set_clientdata(i2c, pdata);
+	mutex_lock(&ktz8866_dev_list_mutex);
 	list_add(&pdata->entry, &ktz8866_dev_list);
+	mutex_unlock(&ktz8866_dev_list_mutex);
 	dev_info(&i2c->dev, "probe sucess end\n");
 
 	return ret;
@@ -166,7 +304,11 @@ static int ktz8866_probe(struct i2c_client *i2c,
 
 static void ktz8866_remove(struct i2c_client *i2c)
 {
-	return ;
+	struct ktz8866_led *ktz = i2c_get_clientdata(i2c);
+
+	mutex_lock(&ktz8866_dev_list_mutex);
+	list_del(&ktz->entry);
+	mutex_unlock(&ktz8866_dev_list_mutex);
 }
 
 static struct of_device_id ktz8866_match_table[] = {
